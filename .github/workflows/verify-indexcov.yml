@@ -1,0 +1,123 @@
+name: Check goleft indexcov report data and CLI times
+on:
+  push:
+    branches: ['verify/indexcov-ef47f15']
+permissions:
+  contents: read
+jobs:
+  indexcov:
+    strategy:
+      fail-fast: false
+      matrix:
+        revision: ['parent', 'main']
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    env:
+      MULTIQC_TEST_DATA_DIR: ${{ github.workspace }}/test-data
+      PYTHONHASHSEED: "0"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          path: after
+          ref: ef47f155378939b75cd86870b5c712097b77667e
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: MultiQC/test-data
+          ref: 20218b972bc3a3f3c8d0eb8dceae52bb7d54b8a7
+          path: test-data
+          sparse-checkout: data/modules/goleft_indexcov
+          persist-credentials: false
+      - name: Check revisions and prepare the parent
+        run: |
+          git -C after worktree add --detach ../before HEAD^
+          test "$(git -C after rev-parse HEAD)" = ef47f155378939b75cd86870b5c712097b77667e
+          test "$(git -C before rev-parse HEAD)" = 6dfee3f4c7911ea498f2b7d2e0f0f120a37d694a
+          test "$(git -C test-data rev-parse HEAD)" = 20218b972bc3a3f3c8d0eb8dceae52bb7d54b8a7
+          test "$(git -C after diff --name-only HEAD^ HEAD)" = multiqc/modules/goleft_indexcov/goleft_indexcov.py
+          git -C after diff --check HEAD^ HEAD
+      - name: Also test the same change on the current main revision
+        if: matrix.revision == 'main'
+        run: |
+          git -C after diff HEAD^ HEAD > "$RUNNER_TEMP/filter.patch"
+          git -C after fetch --no-tags --depth=1 https://github.com/MultiQC/MultiQC.git bc2459c738f51f00f75985e9b3fcd52ea680a3fc
+          git -C before checkout --detach bc2459c738f51f00f75985e9b3fcd52ea680a3fc
+          git -C after checkout --detach bc2459c738f51f00f75985e9b3fcd52ea680a3fc
+          git -C after apply --check "$RUNNER_TEMP/filter.patch"
+          git -C after apply "$RUNNER_TEMP/filter.patch"
+          git -C after diff --check
+          git -C after diff --stat
+          git -C after rev-parse HEAD
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951
+        with:
+          python-version: "3.12"
+          activate-environment: true
+          enable-cache: false
+      - name: Install and check module
+        run: |
+          uv pip install -e ./after pytest pytest-cov syrupy ruff
+          cd after
+          ruff check multiqc/modules/goleft_indexcov/goleft_indexcov.py
+          ruff format --check multiqc/modules/goleft_indexcov/goleft_indexcov.py
+          python -m pytest -q tests/test_modules_run.py -k goleft_indexcov
+      - name: Compare strict CLI reports including startup, plots and file writes
+        run: |
+          python -u - <<'PY'
+          import json, os, platform, re, statistics, subprocess, sys, tempfile, time
+          from pathlib import Path
+          from importlib.metadata import version
+          print('ENV',platform.python_version(),[(k,version(k)) for k in ('multiqc','numpy','plotly','polars')])
+          root=Path.cwd()
+          inputs=root/'test-data/data/modules/goleft_indexcov'
+          print('INPUT',sorted((f.name,f.stat().st_size) for f in inputs.iterdir()))
+          envs={}
+          for rev in ('before','after'):
+              envs[rev]=dict(os.environ,PYTHONPATH=str(root/rev))
+              mod='multiqc.modules.goleft_indexcov.goleft_indexcov'
+              probe=subprocess.check_output([sys.executable,'-c',f'import {mod} as m; print(m.__file__)'],env=envs[rev],cwd=root/rev,text=True)
+              print('CONTROL',rev,probe.strip())
+              assert Path(probe.strip()).resolve()==root/rev/'multiqc/modules/goleft_indexcov/goleft_indexcov.py'
+          allchrom={'goleft_indexcov_config':{'chromosomes':[str(i) for i in range(1,23)]+['X']}}
+          filtered=dict(allchrom,sample_names_ignore=['sample_000*'],sample_names_ignore_re=['sample_001[12]'])
+          for label,config in [('defaults',{}),('chromosomes',allchrom),('filtered',filtered)]:
+              cfg=root/(label+'.yaml')
+              cfg.write_text(json.dumps(config))
+              times={'before':[],'after':[]}
+              expected=None
+              for r in range(7):
+                  for rev in (['after','before'] if r%2==0 else ['before','after']):
+                      with tempfile.TemporaryDirectory() as directory:
+                          out=Path(directory)
+                          cmd=['multiqc','--strict','--no-version-check','--no-ansi','-m','goleft_indexcov','-c',str(cfg),'-o',directory,str(inputs)]
+                          start=time.perf_counter()
+                          p=subprocess.run(cmd,cwd=root/rev,env=envs[rev],capture_output=True,text=True)
+                          elapsed=time.perf_counter()-start
+                          if p.returncode or not (out/'multiqc_report.html').is_file():
+                              print(p.stdout[-1400:],p.stderr[-1800:])
+                              raise RuntimeError((label,rev,p.returncode))
+                          if r:
+                              times[rev].append(elapsed)
+                          doc=json.loads((out/'multiqc_data/multiqc_data.json').read_text())
+                          data=doc['report_saved_raw_data']
+                          plots=doc['report_plot_data']
+                          if not r:
+                              print('CONTROL',label,rev,'raw',list(data)[:6],'plots',list(plots)[:6])
+                          assert data and plots and 'goleft_roc' in data
+                          samples=set().union(*(set(row) for row in data['goleft_roc'].values()))
+                          if not r:
+                              print('CONTROL',label,'samples',len(samples),'chromosomes',len(data['goleft_roc']))
+                          if label=='filtered':
+                              assert samples=={s for s in full if not s.startswith('sample_000') and not re.match('sample_001[12]',s)} and 0<len(samples)<len(full)
+                          if label=='chromosomes':
+                              full=samples
+                              assert len(full)==45
+                          observed=json.dumps([data,plots],sort_keys=True,allow_nan=True)
+                          if expected is None: expected=observed
+                          if expected!=observed:
+                              a,b=json.loads(expected)
+                              print('DIFF',[(key,a[key]==data[key])for key in a],[(key,b[key]==plots.get(key))for key in b])
+                              raise AssertionError((label,rev,r))
+              print('SAMPLES',label,[[round(v,3)for v in a] for a in times.values()])
+              print('RESULT',label,'median s',*[round(statistics.median(a),4) for a in times.values()],'all raw and plot data identical')
+          PY
